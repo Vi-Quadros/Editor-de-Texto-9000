@@ -1,0 +1,322 @@
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import ollama
+import threading
+
+MODEL_NAME = "llama3.2"
+
+#Nodes e Pilhas:
+class Node:
+  def __init__(self, data, next_node=None):
+    self.data = data
+    self.next = next_node
+
+class Pilha:
+  def __init__(self):
+    self.top = None
+    self.size = 0
+
+  def is_empty(self):
+    return self.top is None
+
+  def push(self, data):
+    if not self.is_empty() and self.top.data == data:
+      return
+    new_node = Node(data, self.top)
+    self.top = new_node
+    self.size += 1
+
+  def pop(self):
+    if self.is_empty():
+      return None
+    removed_data = self.top.data
+    self.top = self.top.next
+    self.size -= 1
+    return removed_data
+
+  def clear(self):
+    while not self.is_empty():
+      self.pop()
+
+
+undo_stack = Pilha()
+redo_stack = Pilha()
+
+
+# --- DETECÇÃO PRECISA DE DIFERENÇAS ---
+def compute_diff_summary(texto_antes_undo, texto_depois_undo):
+  """Isola exatamente o trecho que sumiu ou voltou entre os dois snapshots."""
+  start = 0
+  len_antes = len(texto_antes_undo)
+  len_depois = len(texto_depois_undo)
+
+  while (
+      start < len_antes
+      and start < len_depois
+      and texto_antes_undo[start] == texto_depois_undo[start]
+  ):
+    start += 1
+
+  end_antes = len_antes - 1
+  end_depois = len_depois - 1
+  while (
+      end_antes >= start
+      and end_depois >= start
+      and texto_antes_undo[end_antes] == texto_depois_undo[end_depois]
+  ):
+    end_antes -= 1
+    end_depois -= 1
+
+  trecho_que_sumiu = (
+      texto_antes_undo[start : end_antes + 1].strip()
+      if end_antes >= start
+      else ""
+  )
+  trecho_que_voltou = (
+      texto_depois_undo[start : end_depois + 1].strip()
+      if end_depois >= start
+      else ""
+  )
+
+  return trecho_que_sumiu, trecho_que_voltou
+
+
+# --- COMUNICAÇÃO INTELIGENTE COM O OLLAMA ---
+def ask_ollama(versao_depois, versao_antes):
+  trecho_removido, trecho_restaurado = compute_diff_summary(
+      versao_antes, versao_depois
+  )
+
+  if trecho_removido and not trecho_restaurado:
+    fato = (
+        f'O usuário desfez uma digitação e REMOVEU o trecho: "{trecho_removido}"'
+    )
+  elif trecho_restaurado and not trecho_removido:
+    fato = (
+        "O usuário desfez uma exclusão e RESTAUROU o trecho:"
+        f' "{trecho_restaurado}"'
+    )
+  elif trecho_removido and trecho_restaurado:
+    fato = (
+        f'O usuário desfez uma edição: saiu "{trecho_removido}" e voltou'
+        f' "{trecho_restaurado}"'
+    )
+  else:
+    fato = "O usuário desfez uma alteração de espaçamento ou quebra de linha."
+
+  prompt = (
+      "Você é um editor de texto inteligente. Responda estritamente em"
+      " português.\nO usuário pressionou Ctrl+Z (Desfazer) no documento.\n\n"
+      f'DOCUMENTO ANTES DO CTRL+Z:\n"{versao_antes}"\n\n'
+      f'DOCUMENTO DEPOIS DO CTRL+Z:\n"{versao_depois}"\n\n'
+      f"O QUE MUDOU:\n{fato}\n\n"
+      "SUA TAREFA:\n"
+      "Comente em UMA frase curta e inteligente o sentido do que mudou no"
+      " documento (não apenas repita as palavras soltas; explique o papel"
+      " daquela informação no texto).\n"
+      "Comece obrigatoriamente com 'Ação desfeita: '.\n\n"
+      "Exemplos do estilo esperado:\n"
+      "- Ação desfeita: A saudação inicial e a apresentação do autor foram"
+      " removidas.\n"
+      "- Ação desfeita: A cláusula sobre multas contratuais foi adicionada"
+      " novamente ao texto.\n"
+      "- Ação desfeita: O prazo de entrega foi alterado de volta para 10 dias."
+  )
+  try:
+    response = ollama.chat(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": prompt}],
+        options={"temperature": 0.4},
+    )
+    reply = response["message"]["content"].strip()
+
+    if not reply.lower().startswith("ação desfeita:"):
+      reply = f"Ação desfeita: {reply}"
+
+    root.after(0, update_ai_box, reply)
+  except Exception as e:
+    root.after(
+        0,
+        update_ai_box,
+        f"Erro no Ollama: Verifique se o Ollama está rodando.\nDetalhes: {e}",
+    )
+
+
+# --- SINCRONIZAÇÃO DA PILHA COM O EDITOR ---
+def on_key_release(event=None):
+  """Salva snapshots na pilha a cada palavra, linha ou exclusão concluída."""
+  if event and (event.state & 0x4) and event.keysym.lower() in ("z", "y"):
+    return
+
+  if event and event.keysym in (
+      "space",
+      "Return",
+      "BackSpace",
+      "Delete",
+      "Tab",
+  ):
+    current_text = text_area.get(1.0, "end-1c")
+    undo_stack.push(current_text)
+    redo_stack.clear()
+
+
+def on_undo(event=None):
+  """Executa o Ctrl+Z nativo, dá pop() na pilha e pede o comentário da IA."""
+  versao_antes = text_area.get(1.0, "end-1c")
+
+  try:
+    text_area.edit_undo()
+  except tk.TclError:
+    update_ai_box("Nada para desfazer no histórico.")
+    return "break"
+
+  versao_depois = text_area.get(1.0, "end-1c")
+
+  # Sincroniza a pilha manual: dá pop() no estado anterior e guarda o desfeito na redo_stack
+  undo_stack.pop()
+  redo_stack.push(versao_antes)
+  undo_stack.push(versao_depois)
+
+  update_ai_box("A IA está analisando o impacto da mudança...")
+  threading.Thread(
+      target=ask_ollama, args=(versao_depois, versao_antes), daemon=True
+  ).start()
+
+  return "break"
+
+
+def on_redo(event=None):
+  """Refaz a alteração mantendo as pilhas sincronizadas."""
+  if redo_stack.is_empty():
+    return "break"
+
+  try:
+    text_area.edit_redo()
+  except tk.TclError:
+    return "break"
+
+  versao_refeita = redo_stack.pop()
+  undo_stack.push(versao_refeita)
+
+  update_ai_box("Alteração refeita (Ctrl+Y).")
+  return "break"
+
+
+# --- FUNÇÕES DE ARQUIVO E INTERFACE ---
+def new_file():
+  text_area.delete(1.0, tk.END)
+  text_area.edit_reset()
+  undo_stack.clear()
+  redo_stack.clear()
+  undo_stack.push("")
+  root.title("Sem título - Editor de Texto")
+
+
+def open_file():
+  file_path = filedialog.askopenfilename(
+      defaultextension=".txt",
+      filetypes=[("Arquivos de Texto", "*.txt"), ("Todos os Arquivos", "*.*")],
+  )
+  if file_path:
+    text_area.delete(1.0, tk.END)
+    with open(file_path, "r", encoding="utf-8") as file:
+      content = file.read()
+      text_area.insert(1.0, content)
+    text_area.edit_reset()
+    undo_stack.clear()
+    redo_stack.clear()
+    undo_stack.push(content)
+    root.title(f"{file_path} - Editor de Texto")
+
+
+def save_file():
+  file_path = filedialog.asksaveasfilename(
+      defaultextension=".txt",
+      filetypes=[("Arquivos de Texto", "*.txt"), ("Todos os Arquivos", "*.*")],
+  )
+  if file_path:
+    with open(file_path, "w", encoding="utf-8") as file:
+      file.write(text_area.get(1.0, tk.END))
+    root.title(f"{file_path} - Editor de Texto")
+    messagebox.showinfo("Salvo", "Arquivo salvo com sucesso!")
+
+
+def update_ai_box(message):
+  ai_box.config(state=tk.NORMAL)
+  ai_box.delete(1.0, tk.END)
+  ai_box.insert(1.0, message)
+  ai_box.config(state=tk.DISABLED)
+
+
+#"E Deus disse: 'Que haja LUZ!'"
+root = tk.Tk()
+root.title("Sem título - Editor de Texto")
+root.geometry("800x600")
+
+#Painel:
+paned = tk.PanedWindow(
+    root, orient=tk.VERTICAL, sashwidth=6, sashrelief=tk.RAISED
+)
+paned.pack(fill=tk.BOTH, expand=True)
+
+editor_frame = tk.Frame(paned)
+scrollbar = tk.Scrollbar(editor_frame)
+scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+text_area = tk.Text(
+    editor_frame,
+    wrap="word",
+    undo=True,
+    autoseparators=True,
+    yscrollcommand=scrollbar.set,
+    font=("Arial", 12),
+)
+text_area.pack(expand=True, fill=tk.BOTH)
+scrollbar.config(command=text_area.yview)
+
+ai_frame = tk.Frame(paned, bg="#e8e8e8", padx=10, pady=8)
+
+ai_label = tk.Label(
+    ai_frame,
+    text="Histórico Inteligente (Pilha Manual + Ollama)",
+    font=("Arial", 10, "bold"),
+    bg="#e8e8e8",
+)
+ai_label.pack(anchor="w")
+
+ai_box = tk.Text(
+    ai_frame,
+    height=4,
+    wrap="word",
+    bg="#ffffff",
+    fg="#111111",
+    font=("Arial", 10),
+    state=tk.DISABLED,
+)
+ai_box.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+paned.add(editor_frame, minsize=250)
+paned.add(ai_frame, minsize=120)
+
+undo_stack.push("")
+update_ai_box("Pronto! Digite algo e pressione Ctrl+Z para ver o resumo da IA.")
+
+text_area.bind("<KeyRelease>", on_key_release)
+text_area.bind("<Control-z>", on_undo)
+text_area.bind("<Control-Z>", on_undo)
+text_area.bind("<Control-y>", on_redo)
+text_area.bind("<Control-Y>", on_redo)
+
+#Barra Menu Superior:
+menu_bar = tk.Menu(root)
+file_menu = tk.Menu(menu_bar, tearoff=0)
+file_menu.add_command(label="Novo", command=new_file)
+file_menu.add_command(label="Abrir", command=open_file)
+file_menu.add_command(label="Salvar", command=save_file)
+file_menu.add_separator()
+file_menu.add_command(label="Sair", command=root.quit)
+
+menu_bar.add_cascade(label="Arquivo", menu=file_menu)
+root.config(menu=menu_bar)
+
+root.mainloop()
